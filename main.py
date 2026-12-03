@@ -245,7 +245,6 @@ class State:
 
     # Molecule currently being built
     draft_kind: str = ""
-    draft_coefficient: int = 1
     draft_elements: list[Element] = field(default_factory=list)
 
     # Mass input progress
@@ -634,7 +633,6 @@ def molecule_builder(
     state: State,
     kind: str = "",
     action: str = "",
-    coefficient: str = "",
     symbol: str = "",
     subscript: str = "",
 ) -> Page:
@@ -646,6 +644,10 @@ def molecule_builder(
       - action == "delete_element" -> remove the last element
       - action == "save"    -> finish the molecule and go to review
 
+    Every new molecule starts with a coefficient of 1. The user changes
+    coefficients later on the reaction review page, where the whole
+    equation is visible while balancing.
+
     Arguments come from TextBoxes (always strings), so they are converted
     and validated inside try/except. Raising ValueError on bad input jumps
     straight to the shared error message.
@@ -654,7 +656,6 @@ def molecule_builder(
         state: The current app state; the draft fields are modified.
         kind: "reactant" or "product" when starting a new molecule.
         action: Which job to perform ("add", "delete_element", "save").
-        coefficient: Text from the coefficient TextBox.
         symbol: Text from the element-symbol TextBox.
         subscript: Text from the subscript TextBox.
 
@@ -665,29 +666,25 @@ def molecule_builder(
     # Start a new molecule
     if kind != "":
         state.draft_kind = kind
-        state.draft_coefficient = 1
         state.draft_elements = []
         state.error = ""
 
     # Add an element
     if action == "add":
         try:
-            new_coefficient = int(coefficient)
             new_subscript = int(subscript)
             symbol = symbol.strip().capitalize()   # "fE " -> "Fe"
 
-            if new_coefficient <= 0 or new_subscript <= 0:
+            if new_subscript <= 0:
                 raise ValueError
             if symbol not in MOLAR_MASSES:
                 raise ValueError
 
-            state.draft_coefficient = new_coefficient
             state.draft_elements.append(Element(symbol, new_subscript))
             state.error = ""
         except ValueError:
             state.error = (
-                "Please enter a valid coefficient, element symbol, "
-                "and subscript."
+                "Please enter a valid element symbol and subscript."
             )
 
     # Delete the last element
@@ -698,11 +695,6 @@ def molecule_builder(
     # Save the molecule
     if action == "save":
         try:
-            new_coefficient = int(coefficient)
-            if new_coefficient <= 0:
-                raise ValueError
-            state.draft_coefficient = new_coefficient
-
             # Allow saving with one last element still typed in the boxes
             if symbol.strip() != "":
                 symbol = symbol.strip().capitalize()
@@ -715,7 +707,7 @@ def molecule_builder(
                 raise ValueError
 
             new_molecule = Molecule(
-                state.draft_coefficient,
+                1,
                 state.draft_elements.copy(),   # copy so clearing the draft is safe
                 0.0,
             )
@@ -732,15 +724,13 @@ def molecule_builder(
             return reaction_review(state)
         except ValueError:
             state.error = (
-                "Check your coefficient, elements, and subscripts. "
+                "Check your elements and subscripts. "
                 "You must add at least one element."
             )
 
     # ----- Build the page -----
     if len(state.draft_elements) > 0:
-        preview_text = molecule_name(
-            Molecule(state.draft_coefficient, state.draft_elements, 0.0)
-        )
+        preview_text = molecule_name(Molecule(1, state.draft_elements, 0.0))
     else:
         preview_text = "Your molecule will appear here."
 
@@ -754,15 +744,14 @@ def molecule_builder(
 
     content = [
         title("Molecule Builder"),
-        "Currently adding a " + state.draft_kind + ".",
+        "Currently adding a " + state.draft_kind + ". "
+        "You will set its coefficient on the review page.",
         card(
             Header("Preview", 3),
             change_text_size(bold(preview_text), "24px"),
         ),
         HorizontalRule(),
-        Header("Step 1: Coefficient", 3),
-        TextBox("coefficient", str(state.draft_coefficient), "number"),
-        Header("Step 2: Elements", 3),
+        Header("Elements", 3),
     ]
 
     if element_lines:
@@ -794,21 +783,41 @@ def reaction_review(
     state: State,
     delete_reactant: int = -1,
     delete_product: int = -1,
+    change_group: str = "",
+    change_index: int = -1,
+    change_amount: int = 0,
 ) -> Page:
-    """Show the current equation and let the user delete molecules.
+    """Show the current equation, change coefficients, and delete molecules.
 
     A delete index of -1 means "nothing to delete". ADVANCED: the chained
     comparison 0 <= i < len(list) checks that the index is valid in one
     expression (it means 0 <= i AND i < len(list)).
 
+    The + and - buttons next to each molecule call this route again with
+    change_group ("reactants" or "products"), change_index (which molecule)
+    and change_amount (+1 or -1). A coefficient never drops below 1.
+
     Args:
-        state: The current app state; molecules may be removed from it.
+        state: The current app state; molecules may be changed or removed.
         delete_reactant: Index of the reactant to delete, or -1 for none.
         delete_product: Index of the product to delete, or -1 for none.
+        change_group: "reactants" or "products" when changing a
+            coefficient, or "" for no change.
+        change_index: Index of the molecule whose coefficient changes.
+        change_amount: How much to add to the coefficient (+1 or -1).
 
     Returns:
         The reaction review page.
     """
+    # Change a coefficient
+    # ADVANCED: conditional expression picks the matching list.
+    if change_group in ("reactants", "products"):
+        group = state.reactants if change_group == "reactants" else state.products
+        if 0 <= change_index < len(group):
+            new_coefficient = group[change_index].coefficient + change_amount
+            if new_coefficient >= 1:
+                group[change_index].coefficient = new_coefficient
+
     if 0 <= delete_reactant < len(state.reactants):
         state.reactants.pop(delete_reactant)
         reset_mass_inputs(state)
@@ -824,6 +833,7 @@ def reaction_review(
             Header("Your reaction", 3),
             change_text_size(bold(reaction_text(state)), "22px"),
         ),
+        "Use + and − to change a coefficient until the reaction is balanced.",
         HorizontalRule(),
         Header("Reactants", 3),
     ]
@@ -832,6 +842,12 @@ def reaction_review(
         content.append(italic("You have not added any reactants."))
     for i, molecule in enumerate(state.reactants):
         content.append(bold(molecule_name(molecule)))
+        content.append(Button("−", "reaction_review", {
+            "change_group": "reactants", "change_index": i,
+            "change_amount": -1}))
+        content.append(Button("+", "reaction_review", {
+            "change_group": "reactants", "change_index": i,
+            "change_amount": 1}))
         content.append(Button("Delete", "reaction_review",
                               {"delete_reactant": i}))
 
@@ -840,6 +856,12 @@ def reaction_review(
         content.append(italic("You have not added any products."))
     for i, molecule in enumerate(state.products):
         content.append(bold(molecule_name(molecule)))
+        content.append(Button("−", "reaction_review", {
+            "change_group": "products", "change_index": i,
+            "change_amount": -1}))
+        content.append(Button("+", "reaction_review", {
+            "change_group": "products", "change_index": i,
+            "change_amount": 1}))
         content.append(Button("Delete", "reaction_review",
                               {"delete_product": i}))
 
@@ -1254,17 +1276,12 @@ def test_molecule_builder_route() -> None:
     assert_equal(page.state.draft_elements, [])
 
     # Add a valid element (symbol is cleaned up: " h " -> "H")
-    page = molecule_builder(
-        state, action="add", coefficient="2", symbol=" h ", subscript="2"
-    )
+    page = molecule_builder(state, action="add", symbol=" h ", subscript="2")
     assert_equal(page.state.draft_elements, [Element("H", 2)])
-    assert_equal(page.state.draft_coefficient, 2)
     assert_equal(page.state.error, "")
 
     # Invalid symbol is rejected and sets an error
-    page = molecule_builder(
-        state, action="add", coefficient="2", symbol="Xx", subscript="1"
-    )
+    page = molecule_builder(state, action="add", symbol="Xx", subscript="1")
     assert_equal(len(page.state.draft_elements), 1)
     assert_equal(page.state.error != "", True)
 
@@ -1273,28 +1290,54 @@ def test_molecule_builder_route() -> None:
     assert_equal(page.state.draft_elements, [])
 
     # Saving with no elements fails
-    page = molecule_builder(state, action="save", coefficient="1")
+    page = molecule_builder(state, action="save")
     assert_equal(len(page.state.reactants), 0)
     assert_equal(page.state.error != "", True)
 
-    # Saving with one last element typed in the boxes succeeds
-    page = molecule_builder(
-        state, action="save", coefficient="2", symbol="h", subscript="2"
-    )
+    # Saving with one last element typed in the boxes succeeds,
+    # and the new molecule starts with a coefficient of 1
+    page = molecule_builder(state, action="save", symbol="h", subscript="2")
     assert_equal(len(page.state.reactants), 1)
-    assert_equal(molecule_name(page.state.reactants[0]), "2H₂")
+    assert_equal(page.state.reactants[0].coefficient, 1)
+    assert_equal(molecule_name(page.state.reactants[0]), "H₂")
     assert_equal(page.state.draft_elements, [])
 
     # Products go into the products list
     state.draft_kind = "product"
-    page = molecule_builder(
-        state, action="save", coefficient="1", symbol="o", subscript="2"
-    )
+    page = molecule_builder(state, action="save", symbol="o", subscript="2")
     assert_equal(len(page.state.products), 1)
 
 
 def test_reaction_review_route() -> None:
-    """Test deleting molecules and ignoring invalid indexes."""
+    """Test changing coefficients, deleting molecules, and bad indexes."""
+    # Coefficient up and down on a reactant (2H2 -> 3H2 -> 2H2)
+    state = make_state()
+    page = reaction_review(
+        state, change_group="reactants", change_index=0, change_amount=1)
+    assert_equal(page.state.reactants[0].coefficient, 3)
+    page = reaction_review(
+        state, change_group="reactants", change_index=0, change_amount=-1)
+    assert_equal(page.state.reactants[0].coefficient, 2)
+
+    # A coefficient never drops below 1
+    page = reaction_review(
+        state, change_group="reactants", change_index=1, change_amount=-1)
+    assert_equal(page.state.reactants[1].coefficient, 1)
+
+    # Products can be changed too
+    page = reaction_review(
+        state, change_group="products", change_index=0, change_amount=1)
+    assert_equal(page.state.products[0].coefficient, 3)
+
+    # Invalid index or group is ignored
+    page = reaction_review(
+        state, change_group="reactants", change_index=9, change_amount=1)
+    assert_equal(page.state.reactants[0].coefficient, 2)
+    page = reaction_review(
+        state, change_group="nonsense", change_index=0, change_amount=1)
+    assert_equal(page.state.reactants[0].coefficient, 2)
+
+    # Deleting
     state = make_state()
     assert_equal(len(reaction_review(state, delete_reactant=5).state.reactants), 2)
     assert_equal(len(reaction_review(state, delete_reactant=-1).state.reactants), 2)
